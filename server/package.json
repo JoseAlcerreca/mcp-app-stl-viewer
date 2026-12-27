@@ -1,0 +1,25 @@
+{
+  "name": "mcp-app-stl-viewer-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "MCP App server and offline Three.js UI for mcp-app-stl-viewer (STL 3D Viewer)",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node dist/server.bundle.mjs",
+    "test": "node --test test/stl_viewer.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "three": "^0.172.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

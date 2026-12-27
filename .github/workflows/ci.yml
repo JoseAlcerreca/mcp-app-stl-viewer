@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "chore/**", "feat/**", "fix/**"]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Rebuild standalone bundles
+        working-directory: server
+        run: npm run build
+
+      - name: Verify committed server/dist bundles are up to date
+        if: matrix.node-version == 22
+        run: git diff --exit-code server/dist/
+
+      - name: Run unit and MCP stdio integration tests
+        working-directory: server
+        run: npm test

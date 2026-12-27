@@ -1,0 +1,21 @@
+{
+  "name": "stl-viewer",
+  "displayName": "STL 3D Viewer",
+  "version": "1.0.0",
+  "description": "Interactive offline 3D STL model viewer MCP App — preview models inline in chat, open .stl files directly in the file viewer, browse folders in the side pane, inspect millimeter dimensions and mesh stats, and slice parts with highlighted X/Y/Z section contours.",
+  "author": {
+    "name": "Jose Alcérreca",
+    "url": "https://github.com/JoseAlcerreca"
+  },
+  "homepage": "https://github.com/JoseAlcerreca/mcp-app-stl-viewer",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JoseAlcerreca/mcp-app-stl-viewer.git"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Preview an STL model from my workspace inline in chat",
+    "Slice an STL part along the Z axis to inspect its hollow interior",
+    "Link a folder of STL exports so I can browse them in the STL Viewer"
+  ]
+}
