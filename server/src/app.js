@@ -368,43 +368,61 @@ let currentMaterialSig = '';
 
 // ---------------- On-Demand WebGL Render Loop ----------------
 let renderRaf = 0;
+let isRenderingFrame = false;
 let isViewportVisible = true;
-let isOrbitInteracting = false;
 let settleFramesLeft = 0;
+
+function cancelScheduledRender() {
+  if (renderRaf) {
+    cancelAnimationFrame(renderRaf);
+    renderRaf = 0;
+  }
+}
 
 function requestRender(settleFrames = 0) {
   if (settleFrames > settleFramesLeft) {
     settleFramesLeft = settleFrames;
   }
-  if (renderRaf || document.hidden || !isViewportVisible) return;
+  if (renderRaf || isRenderingFrame || document.hidden || !isViewportVisible) return;
   renderRaf = requestAnimationFrame(renderFrame);
 }
 
 function renderFrame() {
   renderRaf = 0;
   if (document.hidden || !isViewportVisible) return;
-  const moved = controls.update();
-  renderer.render(scene, camera);
-  if (isOrbitInteracting || moved || settleFramesLeft > 0) {
+  isRenderingFrame = true;
+  let moved = false;
+  try {
+    moved = controls.update();
+    renderer.render(scene, camera);
+  } finally {
+    isRenderingFrame = false;
+  }
+  if (moved || settleFramesLeft > 0) {
     if (settleFramesLeft > 0) settleFramesLeft--;
-    renderRaf = requestAnimationFrame(renderFrame);
+    if (!renderRaf) {
+      renderRaf = requestAnimationFrame(renderFrame);
+    }
   }
 }
 
-controls.addEventListener('start', () => {
-  isOrbitInteracting = true;
-  requestRender(30);
-});
 controls.addEventListener('change', () => {
-  requestRender(20);
+  if (!isRenderingFrame) {
+    requestRender(1);
+  }
 });
 controls.addEventListener('end', () => {
-  isOrbitInteracting = false;
-  requestRender(45);
+  if (!isRenderingFrame) {
+    requestRender(1);
+  }
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) requestRender(2);
+  if (document.hidden) {
+    cancelScheduledRender();
+  } else {
+    requestRender(1);
+  }
 });
 
 if (typeof IntersectionObserver !== 'undefined') {
@@ -413,7 +431,11 @@ if (typeof IntersectionObserver !== 'undefined') {
       const entry = entries[0];
       if (!entry) return;
       isViewportVisible = entry.isIntersecting;
-      if (isViewportVisible) requestRender(2);
+      if (isViewportVisible) {
+        requestRender(1);
+      } else {
+        cancelScheduledRender();
+      }
     },
     { threshold: 0.01 },
   ).observe(els.viewport);
