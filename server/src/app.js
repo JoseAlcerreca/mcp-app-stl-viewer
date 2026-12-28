@@ -68,6 +68,14 @@ const els = {
   btnPlate: document.getElementById('btn-plate'),
   btnClip: document.getElementById('btn-clip'),
   btnInfo: document.getElementById('btn-info'),
+  btnSendAgent: document.getElementById('btn-send-agent'),
+  sendPanel: document.getElementById('send-panel'),
+  btnSendScreenshot: document.getElementById('btn-send-screenshot'),
+  btnSendSection: document.getElementById('btn-send-section'),
+  sendSectionSub: document.getElementById('send-section-sub'),
+  btnSendOpenSlice: document.getElementById('btn-send-open-slice'),
+  btnSendClear: document.getElementById('btn-send-clear'),
+  sendFeedback: document.getElementById('send-feedback'),
   infoPanel: document.getElementById('info-panel'),
   clipPanel: document.getElementById('clip-panel'),
   btnClipReset: document.getElementById('btn-clip-reset'),
@@ -84,8 +92,13 @@ const state = {
   files: [],
   activeRoot: '',
   activePath: null,
+  modelName: '',
+  currentMeta: null,
   shading: 'solid',
   meshBounds: null,
+  meshOriginOffset: { x: 0, y: 0, z: 0 },
+  hasAttachedContext: false,
+  isSendingContext: false,
   loadToken: 0,
   clip: {
     x: { on: false, ratio: 0.5, flip: false },
@@ -207,20 +220,54 @@ function syncSectionLineClippingPlanes() {
 }
 
 /**
- * Compute exact triangle-plane intersection segments for the active slice plane
- * and render them as highlighted contour lines.
+ * Clip a 3D segment [p0, p1] against an array of THREE.Plane objects.
+ * Returns [x0, y0, z0, x1, y1, z1] or null if completely clipped away.
  */
-function updateSectionContour(axis, pos) {
-  disposeSectionLine(axis);
-  if (!currentMesh || !state.clip[axis].on) return;
+function clipSegmentByPlanes(x0, y0, z0, x1, y1, z1, planes) {
+  let ax = x0, ay = y0, az = z0;
+  let bx = x1, by = y1, bz = z1;
+  const EPS = 1e-5;
+  for (let i = 0; i < planes.length; i++) {
+    const p = planes[i];
+    const da = p.normal.x * ax + p.normal.y * ay + p.normal.z * az + p.constant;
+    const db = p.normal.x * bx + p.normal.y * by + p.normal.z * bz + p.constant;
+    if (da < -EPS && db < -EPS) return null;
+    if (da >= -EPS && db >= -EPS) continue;
+    const denom = da - db;
+    if (Math.abs(denom) < 1e-12) continue;
+    const t = da / denom;
+    const ix = ax + t * (bx - ax);
+    const iy = ay + t * (by - ay);
+    const iz = az + t * (bz - az);
+    if (da < 0) {
+      ax = ix; ay = iy; az = iz;
+    } else {
+      bx = ix; by = iy; bz = iz;
+    }
+  }
+  return [ax, ay, az, bx, by, bz];
+}
+
+/**
+ * Compute exact triangle-plane intersection segments for a slice plane.
+ */
+function computeSectionSegments(axis, pos, { clipByOtherPlanes = false } = {}) {
+  if (!currentMesh) return [];
 
   const posAttr = currentMesh.geometry.getAttribute('position');
-  if (!posAttr) return;
+  if (!posAttr) return [];
   const arr = posAttr.array;
   const triCount = Math.floor(posAttr.count / 3);
   const axisIdx = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
   const segs = [];
   const EPS = 1e-5;
+
+  const otherPlanes = [];
+  if (clipByOtherPlanes) {
+    for (const other of ['x', 'y', 'z']) {
+      if (other !== axis && state.clip[other].on) otherPlanes.push(clipPlanes[other]);
+    }
+  }
 
   for (let t = 0; t < triCount; t++) {
     const base = t * 9;
@@ -265,10 +312,27 @@ function updateSectionContour(axis, pos) {
     }
 
     if (count === 2) {
-      segs.push(p0x, p0y, p0z, p1x, p1y, p1z);
+      if (otherPlanes.length > 0) {
+        const clipped = clipSegmentByPlanes(p0x, p0y, p0z, p1x, p1y, p1z, otherPlanes);
+        if (clipped) segs.push(...clipped);
+      } else {
+        segs.push(p0x, p0y, p0z, p1x, p1y, p1z);
+      }
     }
   }
 
+  return segs;
+}
+
+/**
+ * Render exact triangle-plane intersection segments for the active slice plane
+ * as highlighted contour lines in the 3D scene.
+ */
+function updateSectionContour(axis, pos) {
+  disposeSectionLine(axis);
+  if (!currentMesh || !state.clip[axis].on) return;
+
+  const segs = computeSectionSegments(axis, pos);
   if (segs.length === 0) return;
 
   const geo = new LineSegmentsGeometry();
@@ -506,6 +570,7 @@ function updateClipPlanesFromState(changedAxis = null) {
     syncSectionLineClippingPlanes();
   }
   applyShadingAndClipping();
+  updateSendUiState();
 }
 
 function resetClipState() {
@@ -560,6 +625,9 @@ function clearCurrentModel() {
   }
   currentMaterialSig = '';
   state.meshBounds = null;
+  state.currentMeta = null;
+  state.meshOriginOffset = { x: 0, y: 0, z: 0 };
+  updateSendUiState();
   requestRender();
 }
 
@@ -696,6 +764,8 @@ function displayStlBuffer(buffer, name, sourceLabel, serverMeta = null, formatHi
 
   const resolvedFormat = formatHint || detectBufferStlFormat(buffer);
   const meta = serverMeta || computeClientMeta(geometry, buffer.byteLength, resolvedFormat);
+  state.modelName = name;
+  state.currentMeta = meta;
   updateStatsHud(meta);
 
   if (triCount === 0) {
@@ -716,6 +786,7 @@ function displayStlBuffer(buffer, name, sourceLabel, serverMeta = null, formatHi
   const cx = (bb.min.x + bb.max.x) / 2;
   const cy = (bb.min.y + bb.max.y) / 2;
   const minZ = bb.min.z;
+  state.meshOriginOffset = { x: cx, y: cy, z: minZ };
   geometry.translate(-cx, -cy, -minZ);
   geometry.computeBoundingBox();
   state.meshBounds = geometry.boundingBox.clone();
@@ -908,6 +979,7 @@ function setShadingMode(mode) {
     btn.classList.toggle('active', btn.dataset.shading === mode);
   }
   applyShadingAndClipping();
+  updateSendUiState();
 }
 
 for (const btn of document.querySelectorAll('[data-shading]')) {
@@ -1030,6 +1102,627 @@ els.viewportWrap.addEventListener('drop', (e) => {
   if (file) openLocalFile(file);
 });
 
+// ---------------- Send to Agent (Screenshot & 2D Section Context) ----------------
+const SECTION_HEX = {
+  x: '#fb7185',
+  y: '#4ade80',
+  z: '#38bdf8',
+};
+
+const SECTION_AXES_2D = {
+  x: { u: 'y', v: 'z', uIdx: 1, vIdx: 2, uLabel: 'Y', vLabel: 'Z' },
+  y: { u: 'x', v: 'z', uIdx: 0, vIdx: 2, uLabel: 'X', vLabel: 'Z' },
+  z: { u: 'x', v: 'y', uIdx: 0, vIdx: 1, uLabel: 'X', vLabel: 'Y' },
+};
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function round4(n) {
+  return Math.round(n * 10000) / 10000;
+}
+
+function activeSliceAxes() {
+  return ['x', 'y', 'z'].filter((axis) => state.clip[axis].on);
+}
+
+function collectCameraInfo() {
+  controls.update();
+  const pos = camera.position;
+  const target = controls.target;
+  const up = camera.up;
+  const dir = target.clone().sub(pos);
+  const distance = dir.length();
+  if (distance > 1e-6) dir.divideScalar(distance);
+  return {
+    position: [round2(pos.x), round2(pos.y), round2(pos.z)],
+    target: [round2(target.x), round2(target.y), round2(target.z)],
+    up: [round4(up.x), round4(up.y), round4(up.z)],
+    viewDirection: [round4(dir.x), round4(dir.y), round4(dir.z)],
+    distanceMm: round2(distance),
+    fovDeg: round2(camera.fov),
+    viewerOriginOffsetMm: [
+      round2(state.meshOriginOffset.x),
+      round2(state.meshOriginOffset.y),
+      round2(state.meshOriginOffset.z),
+    ],
+  };
+}
+
+function collectSectionInfo() {
+  const b = state.meshBounds;
+  if (!b) return [];
+  const results = [];
+  for (const axis of activeSliceAxes()) {
+    const cfg = state.clip[axis];
+    const minV = b.min[axis];
+    const maxV = b.max[axis];
+    const pos = minV + (maxV - minV) * cfg.ratio;
+    const origPos = pos + state.meshOriginOffset[axis];
+    const segs3d = computeSectionSegments(axis, pos, { clipByOtherPlanes: true });
+    const proj = SECTION_AXES_2D[axis];
+
+    let uMin = Infinity, uMax = -Infinity;
+    let vMin = Infinity, vMax = -Infinity;
+    const segs2d = [];
+    for (let i = 0; i < segs3d.length; i += 6) {
+      const u0 = segs3d[i + proj.uIdx];
+      const v0 = segs3d[i + proj.vIdx];
+      const u1 = segs3d[i + 3 + proj.uIdx];
+      const v1 = segs3d[i + 3 + proj.vIdx];
+      segs2d.push(u0, v0, u1, v1);
+      if (u0 < uMin) uMin = u0;
+      if (u0 > uMax) uMax = u0;
+      if (u1 < uMin) uMin = u1;
+      if (u1 > uMax) uMax = u1;
+      if (v0 < vMin) vMin = v0;
+      if (v0 > vMax) vMax = v0;
+      if (v1 < vMin) vMin = v1;
+      if (v1 > vMax) vMax = v1;
+    }
+
+    const segmentCount = segs2d.length / 4;
+    const hasContour = segmentCount > 0 && Number.isFinite(uMin);
+    results.push({
+      axis,
+      axisUpper: axis.toUpperCase(),
+      positionMm: round2(pos),
+      originalPositionMm: round2(origPos),
+      ratio: round4(cfg.ratio),
+      percent: Math.round(cfg.ratio * 1000) / 10,
+      flip: cfg.flip,
+      keepSide: cfg.flip ? `>= ${round2(pos)} mm` : `<= ${round2(pos)} mm`,
+      planeAxes: `${proj.uLabel}×${proj.vLabel}`,
+      uAxis: proj.u,
+      vAxis: proj.v,
+      uLabel: proj.uLabel,
+      vLabel: proj.vLabel,
+      segmentCount,
+      contourBounds: hasContour
+        ? {
+            uMin: round2(uMin),
+            uMax: round2(uMax),
+            vMin: round2(vMin),
+            vMax: round2(vMax),
+            widthMm: round2(uMax - uMin),
+            heightMm: round2(vMax - vMin),
+          }
+        : null,
+      modelBounds2d: {
+        uMin: b.min[proj.u],
+        uMax: b.max[proj.u],
+        vMin: b.min[proj.v],
+        vMax: b.max[proj.v],
+      },
+      segs2d,
+    });
+  }
+  return results;
+}
+
+function captureViewportPng() {
+  controls.update();
+  renderer.render(scene, camera);
+
+  const srcCanvas = renderer.domElement;
+  const maxDim = 1600;
+  let w = srcCanvas.width || 960;
+  let h = srcCanvas.height || 640;
+  if (w > maxDim || h > maxDim) {
+    const scale = maxDim / Math.max(w, h);
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
+  }
+
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const ctx = out.getContext('2d');
+
+  // Match the viewport's dark studio radial gradient background
+  const grad = ctx.createRadialGradient(
+    w * 0.5,
+    h * 0.35,
+    0,
+    w * 0.5,
+    h * 0.35,
+    Math.max(w, h) * 0.72,
+  );
+  grad.addColorStop(0, '#1c2230');
+  grad.addColorStop(1, '#0f1218');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(srcCanvas, 0, 0, w, h);
+
+  return out.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+}
+
+function niceGridStep(span) {
+  if (!Number.isFinite(span) || span <= 0) return 10;
+  const rough = span / 6;
+  const pow10 = Math.pow(10, Math.floor(Math.log10(rough)));
+  const norm = rough / pow10;
+  if (norm <= 1.5) return 1 * pow10;
+  if (norm <= 3.5) return 2 * pow10;
+  if (norm <= 7.5) return 5 * pow10;
+  return 10 * pow10;
+}
+
+function drawSectionPanel(ctx, sec, allSections, x, y, w, h) {
+  const headerH = 38;
+  const padL = 56;
+  const padR = 24;
+  const padT = headerH + 18;
+  const padB = 42;
+  const plotW = Math.max(40, w - padL - padR);
+  const plotH = Math.max(40, h - padT - padB);
+
+  // Panel background & border
+  ctx.save();
+  ctx.fillStyle = '#131720';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+
+  // Header strip
+  ctx.fillStyle = '#191e2a';
+  ctx.fillRect(x + 1, y + 1, w - 2, headerH - 1);
+  ctx.beginPath();
+  ctx.moveTo(x, y + headerH);
+  ctx.lineTo(x + w, y + headerH);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
+  ctx.stroke();
+
+  // Header left: axis badge + plane position
+  const axisColor = SECTION_HEX[sec.axis] || '#38bdf8';
+  ctx.fillStyle = axisColor;
+  ctx.font = '700 13px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillText(`${sec.axisUpper} SECTION`, x + 14, y + headerH / 2);
+
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '500 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillText(
+    `${sec.axisUpper} = ${sec.positionMm.toFixed(1)} mm (${sec.percent}%, keep ${sec.flip ? '≥' : '≤'})`,
+    x + 106,
+    y + headerH / 2,
+  );
+
+  // Header right: contour size
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'right';
+  const dimLabel = sec.contourBounds
+    ? `${sec.contourBounds.widthMm.toFixed(1)} × ${sec.contourBounds.heightMm.toFixed(1)} mm`
+    : 'No intersection';
+  ctx.fillText(dimLabel, x + w - 14, y + headerH / 2);
+
+  // Compute equal-aspect mapping from model 2D bounds
+  const mb = sec.modelBounds2d;
+  const spanU = Math.max(1e-3, mb.uMax - mb.uMin);
+  const spanV = Math.max(1e-3, mb.vMax - mb.vMin);
+  const padFrac = 0.1;
+  const viewUMin = mb.uMin - spanU * padFrac;
+  const viewUMax = mb.uMax + spanU * padFrac;
+  const viewVMin = mb.vMin - spanV * padFrac;
+  const viewVMax = mb.vMax + spanV * padFrac;
+  const scale = Math.min(plotW / (viewUMax - viewUMin), plotH / (viewVMax - viewVMin));
+  const uMid = (viewUMin + viewUMax) / 2;
+  const vMid = (viewVMin + viewVMax) / 2;
+  const plotCX = x + padL + plotW / 2;
+  const plotCY = y + padT + plotH / 2;
+
+  const toPxX = (u) => plotCX + (u - uMid) * scale;
+  const toPxY = (v) => plotCY - (v - vMid) * scale;
+
+  // Clip plot area for grid & geometry
+  const plotX0 = x + padL;
+  const plotY0 = y + padT;
+  const step = niceGridStep(Math.max(spanU, spanV));
+
+  // Grid lines
+  const visUMin = uMid - plotW / (2 * scale);
+  const visUMax = uMid + plotW / (2 * scale);
+  const visVMin = vMid - plotH / (2 * scale);
+  const visVMax = vMid + plotH / (2 * scale);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(plotX0, plotY0, plotW, plotH);
+  ctx.clip();
+
+  ctx.fillStyle = '#0d1017';
+  ctx.fillRect(plotX0, plotY0, plotW, plotH);
+
+  ctx.lineWidth = 1;
+  const startU = Math.ceil(visUMin / step) * step;
+  for (let u = startU; u <= visUMax; u += step) {
+    const px = toPxX(u);
+    ctx.strokeStyle = Math.abs(u) < step * 0.001 ? 'rgba(148, 163, 184, 0.3)' : 'rgba(148, 163, 184, 0.1)';
+    ctx.beginPath();
+    ctx.moveTo(px, plotY0);
+    ctx.lineTo(px, plotY0 + plotH);
+    ctx.stroke();
+  }
+  const startV = Math.ceil(visVMin / step) * step;
+  for (let v = startV; v <= visVMax; v += step) {
+    const py = toPxY(v);
+    ctx.strokeStyle = Math.abs(v) < step * 0.001 ? 'rgba(148, 163, 184, 0.3)' : 'rgba(148, 163, 184, 0.1)';
+    ctx.beginPath();
+    ctx.moveTo(plotX0, py);
+    ctx.lineTo(plotX0 + plotW, py);
+    ctx.stroke();
+  }
+
+  // Model 2D footprint outline (dashed)
+  const bx0 = toPxX(mb.uMin);
+  const bx1 = toPxX(mb.uMax);
+  const by0 = toPxY(mb.vMax);
+  const by1 = toPxY(mb.vMin);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
+  ctx.setLineDash([5, 4]);
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
+  ctx.setLineDash([]);
+
+  // Other active slice planes intersecting this 2D plane (for multi-slice clarity)
+  for (const other of allSections) {
+    if (other.axis === sec.axis) continue;
+    const otherColor = SECTION_HEX[other.axis] || '#94a3b8';
+    ctx.strokeStyle = otherColor;
+    ctx.globalAlpha = 0.55;
+    ctx.setLineDash([6, 4]);
+    ctx.lineWidth = 1.5;
+    ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = otherColor;
+    if (other.axis === sec.uAxis) {
+      const px = toPxX(other.positionMm);
+      ctx.beginPath();
+      ctx.moveTo(px, plotY0);
+      ctx.lineTo(px, plotY0 + plotH);
+      ctx.stroke();
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`${other.axisUpper}=${other.positionMm.toFixed(1)}`, px + 4, plotY0 + 6);
+    } else if (other.axis === sec.vAxis) {
+      const py = toPxY(other.positionMm);
+      ctx.beginPath();
+      ctx.moveTo(plotX0, py);
+      ctx.lineTo(plotX0 + plotW, py);
+      ctx.stroke();
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`${other.axisUpper}=${other.positionMm.toFixed(1)}`, plotX0 + plotW - 6, py - 4);
+    }
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
+
+  // Draw crisp 2D cross-section contour segments
+  if (sec.segs2d.length > 0) {
+    ctx.strokeStyle = axisColor;
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (let i = 0; i < sec.segs2d.length; i += 4) {
+      ctx.moveTo(toPxX(sec.segs2d[i]), toPxY(sec.segs2d[i + 1]));
+      ctx.lineTo(toPxX(sec.segs2d[i + 2]), toPxY(sec.segs2d[i + 3]));
+    }
+    ctx.stroke();
+  }
+
+  ctx.restore(); // end plot clip
+
+  // Plot frame border
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(plotX0 + 0.5, plotY0 + 0.5, plotW - 1, plotH - 1);
+
+  // Tick labels (bottom = U axis, left = V axis)
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  for (let u = startU; u <= visUMax; u += step) {
+    const px = toPxX(u);
+    if (px < plotX0 + 18 || px > plotX0 + plotW - 18) continue;
+    ctx.fillText(String(round2(u)), px, plotY0 + plotH + 6);
+  }
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (let v = startV; v <= visVMax; v += step) {
+    const py = toPxY(v);
+    if (py < plotY0 + 10 || py > plotY0 + plotH - 10) continue;
+    ctx.fillText(String(round2(v)), plotX0 - 6, py);
+  }
+
+  // Axis titles
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  ctx.fillText(`${sec.uLabel} (mm)`, plotX0 + plotW / 2, y + h - 6);
+
+  ctx.save();
+  ctx.translate(x + 14, plotY0 + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`${sec.vLabel} (mm)`, 0, 0);
+  ctx.restore();
+
+  ctx.restore();
+}
+
+function renderSectionPng(activeSections) {
+  const count = activeSections.length;
+  const panelW = count === 1 ? 920 : count === 2 ? 720 : 540;
+  const panelH = count === 1 ? 680 : count === 2 ? 640 : 560;
+  const gap = 14;
+  const outerPad = 14;
+  const totalW = outerPad * 2 + panelW * count + gap * (count - 1);
+  const totalH = outerPad * 2 + panelH;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = totalW;
+  canvas.height = totalH;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = '#0b0e14';
+  ctx.fillRect(0, 0, totalW, totalH);
+
+  for (let i = 0; i < count; i++) {
+    const px = outerPad + i * (panelW + gap);
+    drawSectionPanel(ctx, activeSections[i], activeSections, px, outerPad, panelW, panelH);
+  }
+
+  return canvas.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+}
+
+function buildContextText({ kind, cameraInfo, sectionsInfo, saved }) {
+  const name = state.modelName || basenameOfPath(state.activePath) || 'model.stl';
+  const lines = [
+    `## STL Viewer ${kind === 'section' ? '2D Cross-Section' : '3D Screenshot'}`,
+    `- **Model**: ${name}${state.activePath ? ` (\`${state.activePath}\`)` : ''}`,
+  ];
+  if (state.currentMeta && !state.currentMeta.empty) {
+    const [dx, dy, dz] = state.currentMeta.bounds.size;
+    lines.push(
+      `- **Dimensions**: ${dx} × ${dy} × ${dz} mm | **Triangles**: ${state.currentMeta.triangles.toLocaleString()} | **Shading**: ${state.shading}`,
+    );
+  } else {
+    lines.push(`- **Shading**: ${state.shading}`);
+  }
+  lines.push(
+    `- **Image File**: \`${saved.filePath}\` (resource: \`${saved.uri}\`)`,
+    '',
+    '### Camera',
+    `- **Position (mm)**: [${cameraInfo.position.join(', ')}]`,
+    `- **Target (mm)**: [${cameraInfo.target.join(', ')}]`,
+    `- **Up**: [${cameraInfo.up.join(', ')}]`,
+    `- **View Direction**: [${cameraInfo.viewDirection.join(', ')}]`,
+    `- **Distance**: ${cameraInfo.distanceMm} mm | **FOV**: ${cameraInfo.fovDeg}°`,
+    `- **Viewer Coordinate Frame**: XY centered on model, Z=0 at model base (original STL offset: [${cameraInfo.viewerOriginOffsetMm.join(', ')}] mm)`,
+    '',
+    '### Section Planes',
+  );
+
+  if (sectionsInfo.length === 0) {
+    lines.push('- None active');
+  } else {
+    for (const s of sectionsInfo) {
+      const contourPart = s.contourBounds
+        ? ` | contour (${s.planeAxes}): ${s.contourBounds.widthMm} × ${s.contourBounds.heightMm} mm (${s.uLabel}: [${s.contourBounds.uMin}, ${s.contourBounds.uMax}], ${s.vLabel}: [${s.contourBounds.vMin}, ${s.contourBounds.vMax}], ${s.segmentCount} segments)`
+        : ' | contour: no intersection';
+      lines.push(
+        `- **${s.axisUpper} = ${s.positionMm} mm** (original STL ${s.axisUpper} = ${s.originalPositionMm} mm, ${s.percent}%, keep ${s.keepSide}, flip=${s.flip})${contourPart}`,
+      );
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function updateSendUiState() {
+  const canUpdateContext = Boolean(app.getHostCapabilities()?.updateModelContext);
+  els.btnSendAgent.classList.toggle('hidden', !canUpdateContext);
+  if (!canUpdateContext) {
+    els.sendPanel.classList.add('hidden');
+    return;
+  }
+
+  const hasModel = Boolean(currentMesh && state.meshBounds);
+  const axes = activeSliceAxes();
+  els.btnSendAgent.disabled = !hasModel || state.isSendingContext;
+  els.btnSendScreenshot.disabled = !hasModel || state.isSendingContext;
+  els.btnSendSection.disabled = !hasModel || axes.length === 0 || state.isSendingContext;
+  els.btnSendOpenSlice.classList.toggle('hidden', !hasModel || axes.length > 0);
+  els.btnSendClear.classList.toggle('hidden', !state.hasAttachedContext);
+
+  if (!hasModel) {
+    els.sendSectionSub.textContent = 'Load an STL model first';
+  } else if (axes.length === 0) {
+    els.sendSectionSub.textContent = 'Enable a Slice plane first';
+  } else if (axes.length === 1) {
+    const a = axes[0];
+    const b = state.meshBounds;
+    const pos = b.min[a] + (b.max[a] - b.min[a]) * state.clip[a].ratio;
+    els.sendSectionSub.textContent = `2D ${a.toUpperCase()} slice (${pos.toFixed(1)} mm) + camera & section info`;
+  } else {
+    els.sendSectionSub.textContent = `${axes.length}-panel 2D slices (${axes.map((a) => a.toUpperCase()).join(', ')}) + camera & section info`;
+  }
+}
+
+function setSendFeedback(msg, isError = false) {
+  if (!msg) {
+    els.sendFeedback.classList.add('hidden');
+    els.sendFeedback.textContent = '';
+    return;
+  }
+  els.sendFeedback.textContent = msg;
+  els.sendFeedback.classList.toggle('error', isError);
+  els.sendFeedback.classList.remove('hidden');
+}
+
+function closeSendPanel() {
+  els.sendPanel.classList.add('hidden');
+  els.btnSendAgent.classList.remove('active');
+  els.btnSendAgent.setAttribute('aria-pressed', 'false');
+}
+
+async function sendToAgent(kind) {
+  if (!currentMesh || !state.meshBounds || state.isSendingContext) return;
+  const sectionsInfo = collectSectionInfo();
+  if (kind === 'section' && sectionsInfo.length === 0) {
+    setSendFeedback('Enable at least one slice plane first.', true);
+    return;
+  }
+
+  state.isSendingContext = true;
+  updateSendUiState();
+  setSendFeedback(kind === 'section' ? 'Rendering 2D section…' : 'Capturing screenshot…');
+
+  try {
+    const cameraInfo = collectCameraInfo();
+    const pngBase64 = kind === 'section' ? renderSectionPng(sectionsInfo) : captureViewportPng();
+    const shortName = state.modelName || basenameOfPath(state.activePath) || 'model.stl';
+    const saved = await callServer('app_save_snapshot', {
+      png_base64: pngBase64,
+      kind,
+      name: shortName,
+    });
+    if (!saved?.uri) throw new Error('Snapshot was not saved by server');
+
+    const axesLabel = sectionsInfo.map((s) => s.axisUpper).join('+');
+    const summaryText = buildContextText({ kind, cameraInfo, sectionsInfo, saved });
+    const textLabel =
+      kind === 'section'
+        ? `STL Section (${axesLabel}): ${shortName}`
+        : `STL Screenshot: ${shortName}`;
+    const imgTitle =
+      kind === 'section'
+        ? `2D Section (${axesLabel}) PNG`
+        : `3D Screenshot PNG`;
+
+    await app.updateModelContext({
+      content: [
+        {
+          type: 'text',
+          text: summaryText,
+          _meta: {
+            'com.google.antigravity/ui': {
+              label: textLabel,
+            },
+          },
+        },
+        {
+          type: 'resource_link',
+          uri: saved.uri,
+          name: saved.id,
+          title: imgTitle,
+          mimeType: 'image/png',
+          description: `${imgTitle} for ${shortName}`,
+        },
+      ],
+    });
+
+    state.hasAttachedContext = true;
+    setSendFeedback('');
+    closeSendPanel();
+
+    // Brief visual confirmation on the toolbar button
+    const labelSpan = els.btnSendAgent.querySelector('span');
+    if (labelSpan) {
+      const prev = labelSpan.textContent;
+      labelSpan.textContent = 'Attached ✓';
+      els.btnSendAgent.classList.add('attached');
+      setTimeout(() => {
+        labelSpan.textContent = prev;
+      }, 1800);
+    }
+  } catch (err) {
+    setSendFeedback(err.message || String(err), true);
+  } finally {
+    state.isSendingContext = false;
+    updateSendUiState();
+  }
+}
+
+els.btnSendAgent.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const willShow = els.sendPanel.classList.contains('hidden');
+  if (willShow) {
+    updateSendUiState();
+    setSendFeedback('');
+    els.sendPanel.classList.remove('hidden');
+    els.btnSendAgent.classList.add('active');
+    els.btnSendAgent.setAttribute('aria-pressed', 'true');
+  } else {
+    closeSendPanel();
+  }
+});
+
+els.btnSendScreenshot.addEventListener('click', () => sendToAgent('screenshot'));
+els.btnSendSection.addEventListener('click', () => sendToAgent('section'));
+els.btnSendOpenSlice.addEventListener('click', () => {
+  closeSendPanel();
+  els.clipPanel.classList.remove('hidden');
+  els.btnClip.classList.add('active');
+  els.btnClip.setAttribute('aria-pressed', 'true');
+});
+els.btnSendClear.addEventListener('click', async () => {
+  try {
+    await app.updateModelContext({ content: [] });
+    state.hasAttachedContext = false;
+    els.btnSendAgent.classList.remove('attached');
+    setSendFeedback('');
+    closeSendPanel();
+    updateSendUiState();
+  } catch (err) {
+    setSendFeedback(err.message || String(err), true);
+  }
+});
+
+document.addEventListener('click', (e) => {
+  if (
+    !els.sendPanel.classList.contains('hidden') &&
+    !els.sendPanel.contains(e.target) &&
+    !els.btnSendAgent.contains(e.target)
+  ) {
+    closeSendPanel();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !els.sendPanel.classList.contains('hidden')) {
+    closeSendPanel();
+  }
+});
+
 els.btnOpenSidepane.addEventListener('click', async () => {
   if (!state.activePath) return;
   const orig = els.btnOpenSidepane.textContent;
@@ -1101,6 +1794,7 @@ function applyViewMode({ inline = false, fileViewer = false, showFiles = false }
   els.toolbarFilesGroup.classList.toggle('hidden', hideFilesUi);
   const canMessage = Boolean(app.getHostCapabilities()?.message);
   els.btnOpenSidepane.classList.toggle('hidden', !state.inline || !canMessage);
+  updateSendUiState();
   setTimeout(resize, 20);
 }
 
@@ -1191,4 +1885,5 @@ app.ontoolresult = (result) => {
 (async () => {
   await app.connect();
   applyHostContext(app.getHostContext());
+  updateSendUiState();
 })();

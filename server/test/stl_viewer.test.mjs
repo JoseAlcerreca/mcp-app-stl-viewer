@@ -186,7 +186,7 @@ describe('MCP stdio server end-to-end', () => {
   it('exposes UI resources and model/app tools', async () => {
     const { tools } = await client.listTools();
     const names = new Set(tools.map((t) => t.name));
-    for (const expected of ['preview_stl', 'open_stl', 'view_stl_file', 'link_stl_folder', 'app_list_stls', 'app_get_stl_meta', 'app_get_stl_chunk']) {
+    for (const expected of ['preview_stl', 'open_stl', 'view_stl_file', 'link_stl_folder', 'app_list_stls', 'app_get_stl_meta', 'app_get_stl_chunk', 'app_save_snapshot']) {
       assert.ok(names.has(expected), `Missing tool ${expected}`);
     }
 
@@ -235,5 +235,22 @@ describe('MCP stdio server end-to-end', () => {
     assert.ok(!chunkRes.isError);
     assert.equal(chunkRes.structuredContent.done, true);
     assert.equal(Buffer.from(chunkRes.structuredContent.base64, 'base64').length, 84 + 12 * 50);
+
+    // Snapshot save + dynamic image resource read
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const snapRes = await client.callTool({
+      name: 'app_save_snapshot',
+      arguments: { png_base64: pngBase64, kind: 'section', name: 'part.stl' },
+    });
+    assert.ok(!snapRes.isError);
+    assert.equal(snapRes.structuredContent.kind, 'section');
+    assert.equal(snapRes.structuredContent.mimeType, 'image/png');
+    assert.ok(snapRes.structuredContent.uri.startsWith('stl-viewer://snapshots/'));
+    assert.ok(statSync(snapRes.structuredContent.filePath).size > 0);
+
+    const readRes = await client.readResource({ uri: snapRes.structuredContent.uri });
+    assert.equal(readRes.contents.length, 1);
+    assert.equal(readRes.contents[0].mimeType, 'image/png');
+    assert.equal(readRes.contents[0].blob, pngBase64);
   });
 });

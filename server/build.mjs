@@ -86,6 +86,13 @@ const html = `<!DOCTYPE html>
       </div>
 
       <span class="toolbar-spacer"></span>
+      <button id="btn-send-agent" class="icon-btn send-btn hidden" title="Attach screenshot or 2D section + camera/section info to your next agent message" aria-pressed="false" aria-haspopup="true" disabled>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+          <path d="M14.2 1.8L7.2 8.8"/>
+          <path d="M14.2 1.8L9.8 14.2L7.2 8.8L1.8 6.2L14.2 1.8Z"/>
+        </svg>
+        <span>Send to Agent</span>
+      </button>
       <button id="btn-open-sidepane" class="icon-btn sidepane-btn hidden" title="Open full STL Viewer with file browser in the side pane">Side Pane ↗</button>
     </header>
 
@@ -128,6 +135,41 @@ const html = `<!DOCTYPE html>
             <div class="drop-sub">Binary or ASCII STL — parsed locally in browser</div>
           </div>
         </div>
+
+        <section id="send-panel" class="send-panel hidden" aria-label="Send capture to agent">
+          <div class="panel-header">
+            <span>Attach to Next Message</span>
+            <button id="btn-send-clear" class="link-btn hidden" type="button">Clear</button>
+          </div>
+          <button id="btn-send-screenshot" class="send-option" type="button">
+            <span class="send-option-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="1.8" y="3.5" width="12.4" height="9.5" rx="1.6"/>
+                <circle cx="8" cy="8.2" r="2.3"/>
+                <path d="M5.4 3.5L6.3 2.1H9.7L10.6 3.5"/>
+              </svg>
+            </span>
+            <span class="send-option-body">
+              <span class="send-option-title">3D Screenshot</span>
+              <span class="send-option-sub">Current viewport + camera &amp; section info</span>
+            </span>
+          </button>
+          <button id="btn-send-section" class="send-option" type="button">
+            <span class="send-option-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.4"/>
+                <line x1="2.2" y1="8" x2="13.8" y2="8" stroke-dasharray="2.4 1.6"/>
+                <path d="M5 10.8L8 5.2L11 10.8Z"/>
+              </svg>
+            </span>
+            <span class="send-option-body">
+              <span class="send-option-title">2D Section</span>
+              <span id="send-section-sub" class="send-option-sub">Enable a Slice plane first</span>
+            </span>
+          </button>
+          <button id="btn-send-open-slice" class="send-helper-link hidden" type="button">Open Slice planes…</button>
+          <div id="send-feedback" class="send-feedback hidden"></div>
+        </section>
 
         <section id="clip-panel" class="clip-panel hidden" aria-label="Section clipping planes">
           <div class="panel-header">
