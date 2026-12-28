@@ -34,7 +34,7 @@ An interactive, 100% offline **3D STL model viewer** built as a standard [MCP Ap
 ## Installation
 
 ### Antigravity Marketplace
-Search for **STL 3D Viewer** in the Antigravity Plugins / Marketplace UI and click **Install**.
+~Search for **STL 3D Viewer** in the Antigravity Plugins / Marketplace UI and click **Install**.~ (WIP)
 
 ### Antigravity CLI / From Source
 ```bash
