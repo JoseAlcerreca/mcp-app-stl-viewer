@@ -14,11 +14,11 @@
  * - App-only tools (`visibility: ["app"]`):
  *   - `app_list_stls`, `app_get_stl_meta`, `app_get_stl_chunk`
  */
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
@@ -54,7 +54,68 @@ const SKIP_DIRS = new Set([
 const MAX_SCAN_FILES = 2000;
 const MAX_SCAN_DEPTH = 10;
 const DEFAULT_CHUNK_BYTES = 1_500_000; // 1.5 MB raw (~2 MB base64) per chunk
+const MAX_SNAPSHOTS = 24;
+const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024; // 10 MB PNG limit
+const SNAPSHOT_DIR = join(tmpdir(), 'antigravity-stl-viewer-snapshots');
+const snapshots = new Map(); // id -> { id, uri, filePath, base64, kind, name, createdAt }
+let snapshotSeq = 0;
 let lastSelectedPath = null;
+
+function sanitizeSlug(raw) {
+  return String(raw || 'model')
+    .replace(/\.stl$/i, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48) || 'model';
+}
+
+function storeSnapshot({ base64, kind, name }) {
+  const cleanBase64 = String(base64 || '').replace(/^data:image\/png;base64,/, '').trim();
+  if (!cleanBase64) {
+    throw new Error('Empty PNG data');
+  }
+  const buf = Buffer.from(cleanBase64, 'base64');
+  if (buf.length === 0) {
+    throw new Error('Invalid base64 PNG data');
+  }
+  if (buf.length > MAX_SNAPSHOT_BYTES) {
+    throw new Error(`Snapshot exceeds ${(MAX_SNAPSHOT_BYTES / (1024 * 1024)).toFixed(0)} MB limit`);
+  }
+
+  mkdirSync(SNAPSHOT_DIR, { recursive: true });
+  const slug = sanitizeSlug(name);
+  const id = `${slug}-${kind}-${Date.now()}-${++snapshotSeq}.png`;
+  const filePath = join(SNAPSHOT_DIR, id);
+  writeFileSync(filePath, buf);
+
+  const uri = `stl-viewer://snapshots/${id}`;
+  const entry = {
+    id,
+    uri,
+    filePath,
+    base64: cleanBase64,
+    bytes: buf.length,
+    kind,
+    name: name || 'model',
+    createdAt: new Date().toISOString(),
+  };
+  snapshots.set(id, entry);
+
+  while (snapshots.size > MAX_SNAPSHOTS) {
+    const oldestKey = snapshots.keys().next().value;
+    const oldest = snapshots.get(oldestKey);
+    snapshots.delete(oldestKey);
+    if (oldest?.filePath) {
+      try {
+        rmSync(oldest.filePath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
+  return entry;
+}
 
 function expandPath(rawPath) {
   if (!rawPath || typeof rawPath !== 'string') return '';
@@ -267,6 +328,41 @@ registerAppResource(
               prefersBorder: false,
             },
           },
+        },
+      ],
+    };
+  },
+);
+
+// 1C. Dynamic Snapshot Image Resource (for screenshots & 2D sections attached to model context)
+server.registerResource(
+  'STL Viewer Snapshot',
+  new ResourceTemplate('stl-viewer://snapshots/{id}', {
+    list: async () => ({
+      resources: Array.from(snapshots.values()).map((s) => ({
+        uri: s.uri,
+        name: s.id,
+        title: `${s.kind === 'section' ? '2D Section' : '3D Screenshot'}: ${s.name}`,
+        mimeType: 'image/png',
+      })),
+    }),
+  }),
+  {
+    description: 'PNG screenshot or 2D orthographic cross-section captured from the STL 3D Viewer.',
+    mimeType: 'image/png',
+  },
+  async (uri, { id }) => {
+    const key = Array.isArray(id) ? id[0] : String(id || '');
+    const entry = snapshots.get(key);
+    if (!entry) {
+      throw new Error(`Snapshot not found: ${key}`);
+    }
+    return {
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'image/png',
+          blob: entry.base64,
         },
       ],
     };
@@ -651,6 +747,47 @@ registerAppTool(
       return {
         isError: true,
         content: [{ type: 'text', text: `Failed to read STL chunk (${target}): ${err.message || err}` }],
+      };
+    }
+  },
+);
+
+// 6. App-only: Save a captured screenshot or 2D section PNG for attaching to model context
+registerAppTool(
+  server,
+  'app_save_snapshot',
+  {
+    title: 'Save STL Viewer snapshot',
+    description: 'Store a PNG screenshot or 2D cross-section image captured from the STL Viewer so it can be attached as model context.',
+    inputSchema: {
+      png_base64: z.string().describe('Base64-encoded PNG image data.'),
+      kind: z.enum(['screenshot', 'section']).describe('Capture type: 3D screenshot or 2D section.'),
+      name: z.string().optional().describe('Optional model name for labeling the snapshot file.'),
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  async ({ png_base64, kind, name }) => {
+    try {
+      const saved = storeSnapshot({ base64: png_base64, kind, name });
+      return {
+        content: [{ type: 'text', text: `Saved ${kind} snapshot: ${saved.filePath} (${saved.bytes} bytes)` }],
+        structuredContent: {
+          id: saved.id,
+          uri: saved.uri,
+          filePath: saved.filePath,
+          mimeType: 'image/png',
+          bytes: saved.bytes,
+          kind: saved.kind,
+        },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Failed to save snapshot: ${err.message || err}` }],
       };
     }
   },

@@ -83,6 +83,28 @@ html, body {
   background: var(--accent-bg-hover);
 }
 
+.send-btn {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.send-btn:hover:not(:disabled) {
+  background: var(--accent-bg-hover);
+  color: var(--accent);
+}
+
+.send-btn.attached {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--ok);
+}
+
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 /* Toolbar */
 .toolbar {
   display: flex;
@@ -447,6 +469,109 @@ html, body {
   font-size: 11px;
   color: #94a3b8;
   margin-top: 4px;
+}
+
+/* Send to Agent Popover */
+.send-panel {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 268px;
+  background: rgba(20, 23, 30, 0.94);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 9px;
+  padding: 9px 10px;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #f8fafc;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+}
+
+.send-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(34, 38, 49, 0.72);
+  color: #f8fafc;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.send-option:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.send-option:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.send-option-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.send-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.send-option-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.send-option-sub {
+  font-size: 10px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.send-helper-link {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  color: #38bdf8;
+  font-family: inherit;
+  font-size: 11px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.send-helper-link:hover {
+  text-decoration: underline;
+}
+
+.send-feedback {
+  font-size: 10px;
+  color: #94a3b8;
+  padding: 2px 2px 0;
+  line-height: 1.35;
+}
+
+.send-feedback.error {
+  color: #f87171;
 }
 
 /* Clipping Panel */
