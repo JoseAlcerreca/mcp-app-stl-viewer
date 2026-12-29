@@ -2,7 +2,7 @@
   "name": "stl-viewer",
   "displayName": "STL 3D Viewer",
   "version": "1.0.0",
-  "description": "Interactive offline 3D STL model viewer MCP App — preview models inline in chat, open .stl files directly in the file viewer, browse folders in the side pane, inspect millimeter dimensions and mesh stats, and slice parts with highlighted X/Y/Z section contours.",
+  "description": "Interactive offline 3D STL & 3MF model viewer MCP App — preview models inline in chat, open .stl and .3mf files directly in the file viewer, browse folders in the side pane, inspect millimeter dimensions and mesh stats, and slice parts with highlighted X/Y/Z section contours.",
   "author": {
     "name": "Jose Alcérreca",
     "url": "https://github.com/JoseAlcerreca"

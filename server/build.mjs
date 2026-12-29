@@ -47,12 +47,12 @@ const html = `<!DOCTYPE html>
           </svg>
           <span>Files</span>
         </button>
-        <label class="icon-btn" title="Open local .stl file">
+        <label class="icon-btn" title="Open local .stl or .3mf file">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M2 5.5V12.5A1.5 1.5 0 0 0 3.5 14h9a1.5 1.5 0 0 0 1.5-1.5V6.5A1.5 1.5 0 0 0 12.5 5H8L6.5 3H3.5A1.5 1.5 0 0 0 2 4.5z"/>
           </svg>
           <span>Open</span>
-          <input id="file-picker" type="file" accept=".stl,.STL" hidden>
+          <input id="file-picker" type="file" accept=".stl,.STL,.3mf,.3MF" hidden>
         </label>
       </div>
 
@@ -100,17 +100,17 @@ const html = `<!DOCTYPE html>
       <aside id="drawer" class="drawer collapsed">
         <div class="drawer-header">
           <div class="path-row">
-            <input id="root-input" type="text" class="text-input" placeholder="Folder or .stl path…" spellcheck="false">
-            <button id="btn-load-root" class="small-btn" title="Scan folder or open STL path">Go</button>
+            <input id="root-input" type="text" class="text-input" placeholder="Folder, .stl, or .3mf path…" spellcheck="false">
+            <button id="btn-load-root" class="small-btn" title="Scan folder or open .stl / .3mf path">Go</button>
             <button id="btn-refresh" class="small-btn" title="Refresh file list">↻</button>
           </div>
           <div class="search-row">
-            <input id="search-input" type="search" class="text-input" placeholder="Filter STL files…">
+            <input id="search-input" type="search" class="text-input" placeholder="Filter .stl / .3mf files…">
             <span id="file-count" class="count-pill">0</span>
           </div>
         </div>
         <div id="file-list" class="file-list">
-          <div class="empty-list">Scanning for STL files…</div>
+          <div class="empty-list">Scanning for 3D model files…</div>
         </div>
       </aside>
 
@@ -131,8 +131,8 @@ const html = `<!DOCTYPE html>
 
         <div id="drop-overlay" class="drop-overlay hidden">
           <div class="drop-box">
-            <div class="drop-title">Drop .STL file to inspect</div>
-            <div class="drop-sub">Binary or ASCII STL — parsed locally in browser</div>
+            <div class="drop-title">Drop .STL or .3MF file to inspect</div>
+            <div class="drop-sub">Binary/ASCII STL or 3MF — parsed locally in browser</div>
           </div>
         </div>
 

@@ -38,7 +38,7 @@ function render(payload) {
   els.title.textContent = payload.label || (folderPath ? shortFolderLabel(folderPath) : 'STL Folder');
   els.title.title = folderPath || '';
   const count = typeof payload.count === 'number' ? payload.count : 0;
-  els.meta.textContent = `${count} STL ${count === 1 ? 'file' : 'files'}`;
+  els.meta.textContent = `${count} 3D model ${count === 1 ? 'file' : 'files'}`;
   els.meta.title = folderPath || '';
   const canMessage = Boolean(app.getHostCapabilities()?.message);
   els.btn.disabled = !folderPath || !canMessage;

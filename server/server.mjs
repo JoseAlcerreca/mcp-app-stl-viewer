@@ -16,13 +16,13 @@
  */
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
-import { parseStlMeta, peekStlQuick } from './stl_meta.mjs';
+import { isSupportedModelFile, parseStlMeta, peekStlQuick } from './stl_meta.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://stl-viewer/app.html';
@@ -133,7 +133,7 @@ function expandPath(rawPath) {
 }
 
 function isStlFile(filePath) {
-  return typeof filePath === 'string' && extname(filePath).toLowerCase() === '.stl';
+  return isSupportedModelFile(filePath);
 }
 
 function isPathInside(parentDir, childPath) {
@@ -157,11 +157,11 @@ function statSafe(targetPath) {
 
 function validateRegularStlFile(targetPath, rawLabel) {
   if (!targetPath || !isStlFile(targetPath)) {
-    return `Path must be an .stl file: ${rawLabel || ''}`;
+    return `Path must be an .stl or .3mf file: ${rawLabel || ''}`;
   }
   const st = statSafe(targetPath);
   if (!st) {
-    return `STL file not found: ${targetPath}`;
+    return `Model file not found: ${targetPath}`;
   }
   if (!st.isFile()) {
     return `Path is not a regular file: ${targetPath}`;
@@ -374,11 +374,11 @@ registerAppTool(
   server,
   'preview_stl',
   {
-    title: 'Preview STL Inline',
+    title: 'Preview 3D Model Inline',
     description:
-      'Render a compact interactive 3D STL preview inline directly in the chat stream (without the file browser drawer, with a button to open the full viewer in the side pane).',
+      'Render a compact interactive 3D preview (.stl or .3mf) inline directly in the chat stream (without the file browser drawer, with a button to open the full viewer in the side pane).',
     inputSchema: {
-      path: z.string().describe('Absolute path to an .stl file to preview inline.'),
+      path: z.string().describe('Absolute path to an .stl or .3mf file to preview inline.'),
       shading: z.enum(['solid', 'flat', 'wireframe', 'xray']).optional().describe('Initial shading mode.'),
       clip_axis: z.enum(['x', 'y', 'z']).optional().describe('Optional section clipping plane axis.'),
       clip_ratio: z.number().min(0).max(1).optional().describe('Clip plane position ratio from 0.0 to 1.0 (default 0.5).'),
@@ -442,10 +442,10 @@ registerAppTool(
   {
     title: 'STL Viewer',
     description:
-      'Open the full interactive 3D STL Viewer in the side pane (or full page) to inspect .stl models, check millimeter dimensions, triangle count, volume, and slice with section planes. Keeps the Files drawer closed by default unless a specific folder is passed via `root` or `show_files: true`.',
+      'Open the full interactive 3D STL / 3MF Viewer in the side pane (or full page) to inspect .stl and .3mf models, check millimeter dimensions, triangle count, volume, and slice with section planes. Keeps the Files drawer closed by default unless a specific folder is passed via `root` or `show_files: true`.',
     inputSchema: {
-      path: z.string().optional().describe('Absolute path to an .stl file to display.'),
-      root: z.string().optional().describe('Specific folder to browse for multiple .stl files (automatically opens the Files drawer).'),
+      path: z.string().optional().describe('Absolute path to an .stl or .3mf file to display.'),
+      root: z.string().optional().describe('Specific folder to browse for multiple .stl / .3mf files (automatically opens the Files drawer).'),
       show_files: z.boolean().optional().describe('Set true to open the Files drawer on launch (defaults to false unless `root` is provided).'),
       shading: z.enum(['solid', 'flat', 'wireframe', 'xray']).optional().describe('Initial shading mode.'),
       clip_axis: z.enum(['x', 'y', 'z']).optional().describe('Optional section clipping plane axis.'),
@@ -525,13 +525,13 @@ registerAppTool(
   },
 );
 
-// 2C. File Viewer Entrypoint (replaces built-in viewer for .stl files; hidden from model)
+// 2C. File Viewer Entrypoint (replaces built-in viewer for .stl and .3mf files; hidden from model)
 registerAppTool(
   server,
   'view_stl_file',
   {
     title: 'STL Viewer',
-    description: 'Custom 3D file viewer for .stl files.',
+    description: 'Custom 3D file viewer for .stl and .3mf files.',
     inputSchema: {
       file: z
         .object({
@@ -549,7 +549,7 @@ registerAppTool(
           {
             type: 'file',
             title: 'STL Viewer',
-            extensions: ['.stl'],
+            extensions: ['.stl', '.3mf'],
           },
         ],
       },
@@ -572,11 +572,11 @@ registerAppTool(
   server,
   'link_stl_folder',
   {
-    title: 'Link STL Folder',
+    title: 'Link 3D Model Folder',
     description:
-      'Render a compact one-line inline card in chat offering a button to open a specific folder of .stl files in the STL Viewer side pane on demand (without opening the side pane automatically).',
+      'Render a compact one-line inline card in chat offering a button to open a specific folder of .stl and .3mf files in the STL Viewer side pane on demand (without opening the side pane automatically).',
     inputSchema: {
-      root: z.string().describe('Absolute path to a folder containing .stl files.'),
+      root: z.string().describe('Absolute path to a folder containing .stl or .3mf files.'),
       label: z.string().optional().describe('Optional friendly display label for the folder.'),
     },
     _meta: {
@@ -618,8 +618,8 @@ registerAppTool(
   server,
   'app_list_stls',
   {
-    title: 'List STL files',
-    description: 'Scan a directory recursively for .stl files.',
+    title: 'List 3D model files',
+    description: 'Scan a directory recursively for .stl and .3mf files.',
     inputSchema: {
       root: z.string().optional(),
     },
@@ -651,8 +651,8 @@ registerAppTool(
   server,
   'app_get_stl_meta',
   {
-    title: 'Get STL metadata',
-    description: 'Parse full geometry metadata (bounds, triangles, volume, area) for an .stl file.',
+    title: 'Get 3D model metadata',
+    description: 'Parse full geometry metadata (bounds, triangles, volume, area) for an .stl or .3mf file.',
     inputSchema: {
       path: z.string(),
     },
@@ -691,8 +691,8 @@ registerAppTool(
   server,
   'app_get_stl_chunk',
   {
-    title: 'Read STL binary chunk',
-    description: 'Read a slice of raw bytes from an .stl file as base64.',
+    title: 'Read model binary chunk',
+    description: 'Read a slice of raw bytes from an .stl or .3mf file as base64.',
     inputSchema: {
       path: z.string(),
       offset: z.number().int().min(0).optional(),
