@@ -6,6 +6,7 @@ import { describe, it, before, after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { zipSync, strToU8 } from 'three/examples/jsm/libs/fflate.module.js';
 import { parseStlMeta, peekStlQuick } from '../stl_meta.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -71,6 +72,89 @@ function writeAsciiStl(filePath, triangles) {
   }
   lines.push('endsolid test_box\n');
   writeFileSync(filePath, lines.join('\n'), 'utf8');
+}
+
+function makeBox3mfMeshXml(x0, y0, z0, x1, y1, z1) {
+  const verts = [
+    [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+    [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+  ];
+  const tris = [
+    [0, 2, 1], [0, 3, 2],
+    [4, 5, 6], [4, 6, 7],
+    [0, 1, 5], [0, 5, 4],
+    [2, 3, 7], [2, 7, 6],
+    [0, 4, 7], [0, 7, 3],
+    [1, 2, 6], [1, 6, 5],
+  ];
+  return [
+    '      <mesh>',
+    '        <vertices>',
+    ...verts.map(([x, y, z]) => `          <vertex x="${x}" y="${y}" z="${z}"/>`),
+    '        </vertices>',
+    '        <triangles>',
+    ...tris.map(([v1, v2, v3]) => `          <triangle v1="${v1}" v2="${v2}" v3="${v3}"/>`),
+    '        </triangles>',
+    '      </mesh>',
+  ].join('\n');
+}
+
+function writeSimple3mf(filePath, x0, y0, z0, x1, y1, z1, unit = 'millimeter') {
+  const rels = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>`;
+  const model = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="${unit}" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">
+${makeBox3mfMeshXml(x0, y0, z0, x1, y1, z1)}
+    </object>
+  </resources>
+  <build>
+    <item objectid="1"/>
+  </build>
+</model>`;
+  const zipped = zipSync({
+    '_rels/.rels': strToU8(rels),
+    '3D/3dmodel.model': strToU8(model),
+  });
+  writeFileSync(filePath, Buffer.from(zipped));
+}
+
+function writeProductionComponent3mf(filePath) {
+  const rels = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>`;
+  const partModel = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="centimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="10" type="model">
+${makeBox3mfMeshXml(0, 0, 0, 1, 1, 1)}
+    </object>
+  </resources>
+</model>`;
+  const mainModel = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="centimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="1" type="model">
+      <components>
+        <component p:path="/3D/Objects/cube.model" objectid="10"/>
+        <component p:path="/3D/Objects/cube.model" objectid="10" transform="1 0 0 0 1 0 0 0 1 2 0 0"/>
+      </components>
+    </object>
+  </resources>
+  <build>
+    <item objectid="1"/>
+  </build>
+</model>`;
+  const zipped = zipSync({
+    '_rels/.rels': strToU8(rels),
+    '3D/3dmodel.model': strToU8(mainModel),
+    '3D/Objects/cube.model': strToU8(partModel),
+  });
+  writeFileSync(filePath, Buffer.from(zipped));
 }
 
 describe('stl_meta parser', () => {
@@ -152,6 +236,37 @@ describe('stl_meta parser', () => {
     assert.equal(m1.empty, true);
     assert.equal(m1.triangles, 0);
   });
+
+  it('parses standard 3MF dimensions, volume, and surface area accurately', () => {
+    const file = join(dir, 'box_10x20x30.3mf');
+    writeSimple3mf(file, 0, 0, 0, 10, 20, 30, 'millimeter');
+
+    const quick = peekStlQuick(file, statSync(file));
+    assert.equal(quick.format, '3mf');
+    assert.equal(quick.triangles, null);
+    assert.equal(quick.empty, false);
+
+    const meta = parseStlMeta(file);
+    assert.equal(meta.format, '3mf');
+    assert.equal(meta.triangles, 12);
+    assert.equal(meta.empty, false);
+    assert.deepEqual(meta.bounds.size, [10, 20, 30]);
+    assert.equal(meta.volumeCm3, 6);
+    assert.equal(meta.areaCm2, 22);
+  });
+
+  it('parses 3MF production-extension external components, transforms, and non-mm units', () => {
+    const file = join(dir, 'assembly.3mf');
+    writeProductionComponent3mf(file);
+
+    const meta = parseStlMeta(file);
+    assert.equal(meta.format, '3mf');
+    assert.equal(meta.triangles, 24);
+    assert.equal(meta.empty, false);
+    assert.deepEqual(meta.bounds.size, [30, 10, 10]);
+    assert.equal(meta.volumeCm3, 2);
+    assert.equal(meta.areaCm2, 12);
+  });
 });
 
 describe('MCP stdio server end-to-end', () => {
@@ -159,11 +274,14 @@ describe('MCP stdio server end-to-end', () => {
   let client;
   let transport;
   let binPath;
+  let threeMfPath;
 
   before(async () => {
     dir = mkdtempSync(join(tmpdir(), 'stl-mcp-e2e-'));
     binPath = join(dir, 'part.stl');
     writeBinaryStl(binPath, makeBoxTriangles(0, 0, 0, 20, 20, 10));
+    threeMfPath = join(dir, 'part.3mf');
+    writeSimple3mf(threeMfPath, 0, 0, 0, 10, 20, 30);
 
     // Symlinked .stl and directory named .stl edge cases
     symlinkSync(binPath, join(dir, 'linked_part.stl'));
@@ -225,7 +343,17 @@ describe('MCP stdio server end-to-end', () => {
       arguments: { root: dir },
     });
     assert.ok(!folderRes.isError);
-    assert.equal(folderRes.structuredContent.count, 2); // part.stl + linked_part.stl (ignores not_a_file.stl dir)
+    assert.equal(folderRes.structuredContent.count, 3); // part.stl + linked_part.stl + part.3mf (ignores not_a_file.stl dir)
+
+    // preview_stl & app_get_stl_meta work on .3mf files
+    const preview3mf = await client.callTool({
+      name: 'preview_stl',
+      arguments: { path: threeMfPath },
+    });
+    assert.ok(!preview3mf.isError);
+    assert.equal(preview3mf.structuredContent.meta.format, '3mf');
+    assert.equal(preview3mf.structuredContent.meta.triangles, 12);
+    assert.deepEqual(preview3mf.structuredContent.meta.bounds.size, [10, 20, 30]);
 
     // Chunk read matches disk size
     const chunkRes = await client.callTool({
@@ -235,6 +363,15 @@ describe('MCP stdio server end-to-end', () => {
     assert.ok(!chunkRes.isError);
     assert.equal(chunkRes.structuredContent.done, true);
     assert.equal(Buffer.from(chunkRes.structuredContent.base64, 'base64').length, 84 + 12 * 50);
+
+    // Chunk read works for .3mf too
+    const chunk3mf = await client.callTool({
+      name: 'app_get_stl_chunk',
+      arguments: { path: threeMfPath, offset: 0, length: 65536 },
+    });
+    assert.ok(!chunk3mf.isError);
+    assert.equal(chunk3mf.structuredContent.done, true);
+    assert.equal(Buffer.from(chunk3mf.structuredContent.base64, 'base64').length, statSync(threeMfPath).size);
 
     // Snapshot save + dynamic image resource read
     const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';

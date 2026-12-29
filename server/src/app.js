@@ -6,6 +6,10 @@ import {
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader.js';
+import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
+import { parse3mfProductionBuffer } from './threemf_loader.js';
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
@@ -25,6 +29,52 @@ function applyHostContext(ctx) {
 function basenameOfPath(p) {
   const s = String(p || '').replace(/[\\/]+$/, '');
   return s.split(/[\\/]/).pop() || String(p || '');
+}
+
+function is3mfName(name) {
+  return typeof name === 'string' && name.toLowerCase().endsWith('.3mf');
+}
+
+function isSupportedModelName(name) {
+  if (typeof name !== 'string') return false;
+  const lower = name.toLowerCase();
+  return lower.endsWith('.stl') || lower.endsWith('.3mf');
+}
+
+const UNIT_TO_MM = {
+  micron: 0.001,
+  millimeter: 1,
+  centimeter: 10,
+  inch: 25.4,
+  foot: 304.8,
+  meter: 1000,
+};
+
+function isZipBuffer(buffer) {
+  if (!buffer || buffer.byteLength < 4) return false;
+  const b = new Uint8Array(buffer, 0, 4);
+  return b[0] === 0x50 && b[1] === 0x4b && (b[2] === 0x03 || b[2] === 0x05);
+}
+
+function detect3mfUnitScale(buffer) {
+  try {
+    const zip = unzipSync(new Uint8Array(buffer));
+    const decoder = new TextDecoder('utf-8');
+    let modelKey = null;
+    for (const k of Object.keys(zip)) {
+      if (k.replace(/\\/g, '/').toLowerCase().endsWith('.model')) {
+        modelKey = k;
+        if (k.replace(/\\/g, '/').toLowerCase() === '3d/3dmodel.model') break;
+      }
+    }
+    if (!modelKey) return 1;
+    const head = decoder.decode(zip[modelKey].subarray(0, 2048));
+    const m = /<model\b[^>]*\bunit\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(head);
+    const unit = (m?.[1] || m?.[2] || 'millimeter').toLowerCase();
+    return UNIT_TO_MM[unit] ?? 1;
+  } catch {
+    return 1;
+  }
 }
 
 function relativeDisplayPath(filePath, activeRoot) {
@@ -249,18 +299,19 @@ function clipSegmentByPlanes(x0, y0, z0, x1, y1, z1, planes) {
 }
 
 /**
- * Compute exact triangle-plane intersection segments for a slice plane.
+ * Compute exact triangle-plane intersection segments for a slice plane across all meshes.
  */
 function computeSectionSegments(axis, pos, { clipByOtherPlanes = false } = {}) {
-  if (!currentMesh) return [];
+  if (currentMeshes.length === 0) return [];
 
-  const posAttr = currentMesh.geometry.getAttribute('position');
-  if (!posAttr) return [];
-  const arr = posAttr.array;
-  const triCount = Math.floor(posAttr.count / 3);
   const axisIdx = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
   const segs = [];
   const EPS = 1e-5;
+  const v0 = new THREE.Vector3();
+  const v1 = new THREE.Vector3();
+  const v2 = new THREE.Vector3();
+  const pts = [v0, v1, v2];
+  const coord = (v) => (axisIdx === 0 ? v.x : axisIdx === 1 ? v.y : v.z);
 
   const otherPlanes = [];
   if (clipByOtherPlanes) {
@@ -269,54 +320,70 @@ function computeSectionSegments(axis, pos, { clipByOtherPlanes = false } = {}) {
     }
   }
 
-  for (let t = 0; t < triCount; t++) {
-    const base = t * 9;
-    const d0 = arr[base + axisIdx] - pos;
-    const d1 = arr[base + 3 + axisIdx] - pos;
-    const d2 = arr[base + 6 + axisIdx] - pos;
+  for (const mesh of currentMeshes) {
+    const posAttr = mesh.geometry?.getAttribute('position');
+    if (!posAttr) continue;
+    const indexAttr = mesh.geometry.index;
+    const triCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
+    const matWorld = mesh.matrixWorld;
 
-    // Fast reject: all vertices strictly on the same side of the plane
-    if ((d0 > EPS && d1 > EPS && d2 > EPS) || (d0 < -EPS && d1 < -EPS && d2 < -EPS)) {
-      continue;
-    }
+    for (let t = 0; t < triCount; t++) {
+      const i0 = indexAttr ? indexAttr.getX(t * 3) : t * 3;
+      const i1 = indexAttr ? indexAttr.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = indexAttr ? indexAttr.getX(t * 3 + 2) : t * 3 + 2;
 
-    let count = 0;
-    let p0x = 0, p0y = 0, p0z = 0;
-    let p1x = 0, p1y = 0, p1z = 0;
+      v0.fromBufferAttribute(posAttr, i0).applyMatrix4(matWorld);
+      v1.fromBufferAttribute(posAttr, i1).applyMatrix4(matWorld);
+      v2.fromBufferAttribute(posAttr, i2).applyMatrix4(matWorld);
 
-    // Check each of the 3 edges: (0,1), (1,2), (2,0)
-    const edges = [
-      [base, base + 3, d0, d1],
-      [base + 3, base + 6, d1, d2],
-      [base + 6, base, d2, d0],
-    ];
+      const d0 = coord(v0) - pos;
+      const d1 = coord(v1) - pos;
+      const d2 = coord(v2) - pos;
 
-    for (let e = 0; e < 3; e++) {
-      const [ia, ib, da, db] = edges[e];
-      if ((da >= 0 && db < 0) || (da < 0 && db >= 0)) {
-        const denom = da - db;
-        if (Math.abs(denom) < 1e-12) continue;
-        const f = da / denom;
-        const ix = arr[ia] + f * (arr[ib] - arr[ia]);
-        const iy = arr[ia + 1] + f * (arr[ib + 1] - arr[ia + 1]);
-        const iz = arr[ia + 2] + f * (arr[ib + 2] - arr[ia + 2]);
-        if (count === 0) {
-          p0x = ix; p0y = iy; p0z = iz;
-          count = 1;
-        } else {
-          p1x = ix; p1y = iy; p1z = iz;
-          count = 2;
-          break;
+      // Fast reject: all vertices strictly on the same side of the plane
+      if ((d0 > EPS && d1 > EPS && d2 > EPS) || (d0 < -EPS && d1 < -EPS && d2 < -EPS)) {
+        continue;
+      }
+
+      let count = 0;
+      let p0x = 0, p0y = 0, p0z = 0;
+      let p1x = 0, p1y = 0, p1z = 0;
+
+      const edges = [
+        [0, 1, d0, d1],
+        [1, 2, d1, d2],
+        [2, 0, d2, d0],
+      ];
+
+      for (let e = 0; e < 3; e++) {
+        const [ea, eb, da, db] = edges[e];
+        if ((da >= 0 && db < 0) || (da < 0 && db >= 0)) {
+          const denom = da - db;
+          if (Math.abs(denom) < 1e-12) continue;
+          const f = da / denom;
+          const va = pts[ea];
+          const vb = pts[eb];
+          const ix = va.x + f * (vb.x - va.x);
+          const iy = va.y + f * (vb.y - va.y);
+          const iz = va.z + f * (vb.z - va.z);
+          if (count === 0) {
+            p0x = ix; p0y = iy; p0z = iz;
+            count = 1;
+          } else {
+            p1x = ix; p1y = iy; p1z = iz;
+            count = 2;
+            break;
+          }
         }
       }
-    }
 
-    if (count === 2) {
-      if (otherPlanes.length > 0) {
-        const clipped = clipSegmentByPlanes(p0x, p0y, p0z, p1x, p1y, p1z, otherPlanes);
-        if (clipped) segs.push(...clipped);
-      } else {
-        segs.push(p0x, p0y, p0z, p1x, p1y, p1z);
+      if (count === 2) {
+        if (otherPlanes.length > 0) {
+          const clipped = clipSegmentByPlanes(p0x, p0y, p0z, p1x, p1y, p1z, otherPlanes);
+          if (clipped) segs.push(...clipped);
+        } else {
+          segs.push(p0x, p0y, p0z, p1x, p1y, p1z);
+        }
       }
     }
   }
@@ -330,7 +397,7 @@ function computeSectionSegments(axis, pos, { clipByOtherPlanes = false } = {}) {
  */
 function updateSectionContour(axis, pos) {
   disposeSectionLine(axis);
-  if (!currentMesh || !state.clip[axis].on) return;
+  if (currentMeshes.length === 0 || !state.clip[axis].on) return;
 
   const segs = computeSectionSegments(axis, pos);
   if (segs.length === 0) return;
@@ -362,49 +429,69 @@ function updateSectionContour(axis, pos) {
 }
 
 const stlLoader = new STLLoader();
-let currentMesh = null;
+const threeMfLoader = new ThreeMFLoader();
+let currentModelGroup = null;
+let currentMeshes = [];
 let currentWireOverlay = null;
 let currentMaterialSig = '';
 
 // ---------------- On-Demand WebGL Render Loop ----------------
 let renderRaf = 0;
+let isRenderingFrame = false;
 let isViewportVisible = true;
-let isOrbitInteracting = false;
 let settleFramesLeft = 0;
+
+function cancelScheduledRender() {
+  if (renderRaf) {
+    cancelAnimationFrame(renderRaf);
+    renderRaf = 0;
+  }
+}
 
 function requestRender(settleFrames = 0) {
   if (settleFrames > settleFramesLeft) {
     settleFramesLeft = settleFrames;
   }
-  if (renderRaf || document.hidden || !isViewportVisible) return;
+  if (renderRaf || isRenderingFrame || document.hidden || !isViewportVisible) return;
   renderRaf = requestAnimationFrame(renderFrame);
 }
 
 function renderFrame() {
   renderRaf = 0;
   if (document.hidden || !isViewportVisible) return;
-  const moved = controls.update();
-  renderer.render(scene, camera);
-  if (isOrbitInteracting || moved || settleFramesLeft > 0) {
+  isRenderingFrame = true;
+  let moved = false;
+  try {
+    moved = controls.update();
+    renderer.render(scene, camera);
+  } finally {
+    isRenderingFrame = false;
+  }
+  if (moved || settleFramesLeft > 0) {
     if (settleFramesLeft > 0) settleFramesLeft--;
-    renderRaf = requestAnimationFrame(renderFrame);
+    if (!renderRaf) {
+      renderRaf = requestAnimationFrame(renderFrame);
+    }
   }
 }
 
-controls.addEventListener('start', () => {
-  isOrbitInteracting = true;
-  requestRender(30);
-});
 controls.addEventListener('change', () => {
-  requestRender(20);
+  if (!isRenderingFrame) {
+    requestRender(1);
+  }
 });
 controls.addEventListener('end', () => {
-  isOrbitInteracting = false;
-  requestRender(45);
+  if (!isRenderingFrame) {
+    requestRender(1);
+  }
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) requestRender(2);
+  if (document.hidden) {
+    cancelScheduledRender();
+  } else {
+    requestRender(1);
+  }
 });
 
 if (typeof IntersectionObserver !== 'undefined') {
@@ -413,7 +500,11 @@ if (typeof IntersectionObserver !== 'undefined') {
       const entry = entries[0];
       if (!entry) return;
       isViewportVisible = entry.isIntersecting;
-      if (isViewportVisible) requestRender(2);
+      if (isViewportVisible) {
+        requestRender(1);
+      } else {
+        cancelScheduledRender();
+      }
     },
     { threshold: 0.01 },
   ).observe(els.viewport);
@@ -455,7 +546,29 @@ function activeClipSignature() {
   return ['x', 'y', 'z'].filter((a) => state.clip[a].on).join('');
 }
 
-function buildMaterial(mode) {
+function extractBaseMaterialInfo(origMat) {
+  if (!origMat) {
+    return { color: null, vertexColors: false, map: null, roughness: null, metalness: null };
+  }
+  const hasMap = Boolean(origMat.map);
+  const hasVertexColors = Boolean(origMat.vertexColors);
+  const isDefaultWhite =
+    !hasMap &&
+    !hasVertexColors &&
+    (!origMat.name || origMat.name === THREE.Loader.DEFAULT_MATERIAL_NAME) &&
+    origMat.color &&
+    origMat.color.getHex() === 0xffffff;
+
+  return {
+    color: !isDefaultWhite && origMat.color ? origMat.color.getHex() : null,
+    vertexColors: hasVertexColors,
+    map: origMat.map || null,
+    roughness: typeof origMat.roughness === 'number' ? origMat.roughness : null,
+    metalness: typeof origMat.metalness === 'number' ? origMat.metalness : null,
+  };
+}
+
+function buildMaterial(mode, baseMat = null) {
   const planes = activeClippingPlanes();
   const side = planes.length > 0 || mode === 'xray' ? THREE.DoubleSide : THREE.FrontSide;
 
@@ -478,10 +591,19 @@ function buildMaterial(mode) {
       clippingPlanes: planes,
     });
   }
+
+  const hasVertexColors = Boolean(baseMat?.vertexColors);
+  const hasMap = Boolean(baseMat?.map);
+  const resolvedColor = hasVertexColors || hasMap
+    ? (baseMat?.color ?? 0xffffff)
+    : (baseMat?.color ?? 0xdbeafe);
+
   return new THREE.MeshStandardMaterial({
-    color: 0xdbeafe,
-    roughness: mode === 'flat' ? 0.5 : 0.42,
-    metalness: 0.08,
+    color: resolvedColor,
+    vertexColors: hasVertexColors,
+    map: baseMat?.map || null,
+    roughness: baseMat?.roughness ?? (mode === 'flat' ? 0.5 : 0.42),
+    metalness: baseMat?.metalness ?? 0.08,
     flatShading: mode === 'flat',
     side,
     clippingPlanes: planes,
@@ -490,30 +612,44 @@ function buildMaterial(mode) {
 }
 
 function ensureWireOverlay() {
-  if (currentWireOverlay || !currentMesh) return;
-  const edges = new THREE.EdgesGeometry(currentMesh.geometry, 35);
-  currentWireOverlay = new THREE.LineSegments(
-    edges,
-    new THREE.LineBasicMaterial({
-      color: 0x7dd3fc,
-      transparent: true,
-      opacity: 0.45,
-      clippingPlanes: activeClippingPlanes(),
-    }),
-  );
+  if (currentWireOverlay || currentMeshes.length === 0) return;
+  const group = new THREE.Group();
+  const planes = activeClippingPlanes();
+  for (const mesh of currentMeshes) {
+    if (!mesh.geometry) continue;
+    const edges = new THREE.EdgesGeometry(mesh.geometry, 35);
+    const line = new THREE.LineSegments(
+      edges,
+      new THREE.LineBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.45,
+        clippingPlanes: planes,
+      }),
+    );
+    line.matrixAutoUpdate = false;
+    line.matrix.copy(mesh.matrixWorld);
+    group.add(line);
+  }
+  currentWireOverlay = group;
   scene.add(currentWireOverlay);
 }
 
 function applyShadingAndClipping(forceRebuild = false) {
-  if (!currentMesh) {
+  if (currentMeshes.length === 0) {
     requestRender();
     return;
   }
   const nextSig = `${state.shading}|${activeClipSignature()}`;
   if (forceRebuild || nextSig !== currentMaterialSig) {
-    const oldMat = currentMesh.material;
-    currentMesh.material = buildMaterial(state.shading);
-    if (oldMat) oldMat.dispose();
+    for (const mesh of currentMeshes) {
+      const oldMat = mesh.material;
+      mesh.material = buildMaterial(state.shading, mesh.userData.baseMat);
+      if (oldMat) {
+        if (Array.isArray(oldMat)) oldMat.forEach((m) => m.dispose());
+        else oldMat.dispose();
+      }
+    }
     currentMaterialSig = nextSig;
   }
 
@@ -522,7 +658,10 @@ function applyShadingAndClipping(forceRebuild = false) {
   }
   if (currentWireOverlay) {
     currentWireOverlay.visible = state.shading === 'xray';
-    currentWireOverlay.material.clippingPlanes = activeClippingPlanes();
+    const planes = activeClippingPlanes();
+    for (const child of currentWireOverlay.children) {
+      if (child.material) child.material.clippingPlanes = planes;
+    }
   }
   requestRender();
 }
@@ -611,16 +750,30 @@ function setCameraView(view) {
 // ---------------- Geometry Loading & Stats ----------------
 function clearCurrentModel() {
   clearAllSectionLines();
-  if (currentMesh) {
-    scene.remove(currentMesh);
-    currentMesh.geometry.dispose();
-    currentMesh.material.dispose();
-    currentMesh = null;
+  if (currentModelGroup) {
+    scene.remove(currentModelGroup);
+    const disposedTextures = new Set();
+    for (const mesh of currentMeshes) {
+      mesh.geometry?.dispose();
+      if (mesh.material) {
+        if (Array.isArray(mesh.material)) mesh.material.forEach((m) => m.dispose());
+        else mesh.material.dispose();
+      }
+      const tex = mesh.userData?.baseMat?.map;
+      if (tex && !disposedTextures.has(tex)) {
+        tex.dispose();
+        disposedTextures.add(tex);
+      }
+    }
+    currentModelGroup = null;
+    currentMeshes = [];
   }
   if (currentWireOverlay) {
     scene.remove(currentWireOverlay);
-    currentWireOverlay.geometry.dispose();
-    currentWireOverlay.material.dispose();
+    for (const child of currentWireOverlay.children) {
+      child.geometry?.dispose();
+      child.material?.dispose();
+    }
     currentWireOverlay = null;
   }
   currentMaterialSig = '';
@@ -671,46 +824,76 @@ function detectBufferStlFormat(buffer) {
   return 'ascii';
 }
 
-function computeClientMeta(geometry, fileSize, formatHint) {
-  const pos = geometry.getAttribute('position');
-  const triCount = pos ? Math.floor(pos.count / 3) : 0;
-  if (triCount === 0) {
+function computeClientMeta(meshes, fileSize, formatHint) {
+  let triCount = 0;
+  let totalVolumeMm3 = 0;
+  let area = 0;
+  const bb = new THREE.Box3();
+  const v1 = new THREE.Vector3();
+  const v2 = new THREE.Vector3();
+  const v3 = new THREE.Vector3();
+
+  for (const mesh of meshes) {
+    const pos = mesh.geometry?.getAttribute('position');
+    if (!pos) continue;
+    const idx = mesh.geometry.index;
+    const count = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+    if (count === 0) continue;
+
+    const mat = mesh.matrixWorld;
+    let vol6 = 0;
+    let hasOrigin = false;
+    let ox = 0, oy = 0, oz = 0;
+
+    for (let t = 0; t < count; t++) {
+      const i0 = idx ? idx.getX(t * 3) : t * 3;
+      const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+
+      v1.fromBufferAttribute(pos, i0).applyMatrix4(mat);
+      v2.fromBufferAttribute(pos, i1).applyMatrix4(mat);
+      v3.fromBufferAttribute(pos, i2).applyMatrix4(mat);
+
+      bb.expandByPoint(v1);
+      bb.expandByPoint(v2);
+      bb.expandByPoint(v3);
+
+      if (!hasOrigin) {
+        ox = v1.x; oy = v1.y; oz = v1.z;
+        hasOrigin = true;
+      }
+      const ax = v1.x - ox, ay = v1.y - oy, az = v1.z - oz;
+      const bx = v2.x - ox, by = v2.y - oy, bz = v2.z - oz;
+      const cx = v3.x - ox, cy = v3.y - oy, cz = v3.z - oz;
+      vol6 +=
+        ax * (by * cz - bz * cy) -
+        ay * (bx * cz - bz * cx) +
+        az * (bx * cy - by * cx);
+
+      const ux = v2.x - v1.x, uy = v2.y - v1.y, uz = v2.z - v1.z;
+      const vx = v3.x - v1.x, vy = v3.y - v1.y, vz = v3.z - v1.z;
+      area += 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+      triCount++;
+    }
+    totalVolumeMm3 += Math.abs(vol6) / 6;
+  }
+
+  if (triCount === 0 || bb.isEmpty()) {
     return { empty: true, triangles: 0, size: fileSize, format: formatHint || (fileSize === 0 ? 'empty' : 'ascii') };
   }
-  geometry.computeBoundingBox();
-  const bb = geometry.boundingBox;
+
   const dims = [
     Math.round((bb.max.x - bb.min.x) * 100) / 100,
     Math.round((bb.max.y - bb.min.y) * 100) / 100,
     Math.round((bb.max.z - bb.min.z) * 100) / 100,
   ];
-  let vol6 = 0;
-  let area = 0;
-  const arr = pos.array;
-  const ox = arr[0], oy = arr[1], oz = arr[2];
-  for (let i = 0; i < triCount * 9; i += 9) {
-    const x1 = arr[i], y1 = arr[i + 1], z1 = arr[i + 2];
-    const x2 = arr[i + 3], y2 = arr[i + 4], z2 = arr[i + 5];
-    const x3 = arr[i + 6], y3 = arr[i + 7], z3 = arr[i + 8];
-    const ax = x1 - ox, ay = y1 - oy, az = z1 - oz;
-    const bx = x2 - ox, by = y2 - oy, bz = z2 - oz;
-    const cx = x3 - ox, cy = y3 - oy, cz = z3 - oz;
-    vol6 +=
-      ax * (by * cz - bz * cy) -
-      ay * (bx * cz - bz * cx) +
-      az * (bx * cy - by * cx);
-    const ux = x2 - x1, uy = y2 - y1, uz = z2 - z1;
-    const vx = x3 - x1, vy = y3 - y1, vz = z3 - z1;
-    area += 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
-  }
-  const volumeMm3 = Math.abs(vol6) / 6;
   return {
     empty: false,
     triangles: triCount,
     size: fileSize,
     format: formatHint || 'binary',
     bounds: { size: dims },
-    volumeCm3: Math.round((volumeMm3 / 1000) * 100) / 100,
+    volumeCm3: Math.round((totalVolumeMm3 / 1000) * 100) / 100,
     areaCm2: Math.round((area / 100) * 100) / 100,
   };
 }
@@ -746,31 +929,108 @@ function updateStatsHud(meta) {
 function displayStlBuffer(buffer, name, sourceLabel, serverMeta = null, formatHint = null) {
   clearCurrentModel();
 
-  let geometry;
+  const is3mf = formatHint === '3mf' || is3mfName(name) || isZipBuffer(buffer);
+  let group;
+  const meshes = [];
+
   try {
-    geometry = stlLoader.parse(buffer);
+    if (is3mf) {
+      try {
+        group = threeMfLoader.parse(buffer);
+        if (group) {
+          const unitScale = detect3mfUnitScale(buffer);
+          if (unitScale !== 1) group.scale.setScalar(unitScale);
+        }
+      } catch {
+        group = null;
+      }
+      // Check if ThreeMFLoader produced meshes; if it failed or produced an empty group
+      // (e.g. Bambu Studio / OrcaSlicer Production Extension 3MFs with external 3D/Objects/*.model),
+      // fall back to our Production-Extension-aware 3MF loader.
+      let hasThreeMfMesh = false;
+      if (group) {
+        group.traverse((c) => {
+          if (c.isMesh && c.geometry?.getAttribute('position')?.count > 0) hasThreeMfMesh = true;
+        });
+      }
+      if (!hasThreeMfMesh) {
+        group = parse3mfProductionBuffer(buffer);
+      }
+      if (!group) throw new Error('Invalid or unsupported 3MF archive');
+      group.traverse((child) => {
+        if (child.isMesh && child.geometry) {
+          const origMat = Array.isArray(child.material) ? child.material[0] : child.material;
+          child.userData.baseMat = extractBaseMaterialInfo(origMat);
+          if (origMat) {
+            if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
+            else origMat.dispose();
+          }
+          // 3MF meshes are indexed (vertices shared across 90° edges/holes).
+          // Plain computeVertexNormals() averages flat face normals with perpendicular walls,
+          // causing radial shading starbursts. Use crease-angle normals (30°) so flat faces
+          // and sharp holes stay crisp while curved surfaces stay smooth.
+          const posAttr = child.geometry.getAttribute('position');
+          const idxAttr = child.geometry.index;
+          const meshTris = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor((posAttr?.count || 0) / 3);
+          if (meshTris > 0 && meshTris <= 150_000) {
+            const creased = toCreasedNormals(child.geometry, Math.PI / 6);
+            if (creased !== child.geometry) {
+              child.geometry.dispose();
+              child.geometry = creased;
+            }
+          } else {
+            if (child.geometry.index) {
+              const nonIdx = child.geometry.toNonIndexed();
+              child.geometry.dispose();
+              child.geometry = nonIdx;
+            }
+            child.geometry.computeVertexNormals();
+          }
+          meshes.push(child);
+        }
+      });
+    } else {
+      const geometry = stlLoader.parse(buffer);
+      geometry.computeVertexNormals();
+      const mesh = new THREE.Mesh(geometry);
+      mesh.userData.baseMat = extractBaseMaterialInfo(null);
+      group = new THREE.Group();
+      group.add(mesh);
+      meshes.push(mesh);
+    }
   } catch (err) {
-    showStatus('Failed to parse STL', err.message || 'Unsupported or corrupted file', 'error');
+    showStatus(
+      is3mf ? 'Failed to parse 3MF' : 'Failed to parse STL',
+      err.message || 'Unsupported or corrupted file',
+      'error',
+    );
     updateStatsHud(null);
     return;
   }
 
-  const pos = geometry.getAttribute('position');
-  const triCount = pos ? Math.floor(pos.count / 3) : 0;
+  let triCount = 0;
+  for (const mesh of meshes) {
+    const pos = mesh.geometry?.getAttribute('position');
+    if (!pos) continue;
+    const idx = mesh.geometry.index;
+    triCount += idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+  }
 
   els.modelName.textContent = name;
   els.modelSource.textContent = sourceLabel;
   els.modelBadge.classList.remove('hidden');
 
-  const resolvedFormat = formatHint || detectBufferStlFormat(buffer);
-  const meta = serverMeta || computeClientMeta(geometry, buffer.byteLength, resolvedFormat);
+  group.updateMatrixWorld(true);
+  const resolvedFormat = is3mf ? (buffer.byteLength === 0 ? 'empty' : '3mf') : (formatHint || detectBufferStlFormat(buffer));
+  const meta = serverMeta || computeClientMeta(meshes, buffer.byteLength, resolvedFormat);
   state.modelName = name;
   state.currentMeta = meta;
   updateStatsHud(meta);
 
   if (triCount === 0) {
+    for (const mesh of meshes) mesh.geometry?.dispose();
     showStatus(
-      'Empty STL mesh (0 triangles)',
+      is3mf ? 'Empty 3MF mesh (0 triangles)' : 'Empty STL mesh (0 triangles)',
       `${name} contains no triangle geometry (${formatBytes(buffer.byteLength)}).`,
       'warn',
     );
@@ -779,21 +1039,24 @@ function displayStlBuffer(buffer, name, sourceLabel, serverMeta = null, formatHi
   }
 
   hideStatus();
-  geometry.computeVertexNormals();
-  geometry.computeBoundingBox();
 
-  const bb = geometry.boundingBox;
+  const bb = new THREE.Box3().setFromObject(group);
   const cx = (bb.min.x + bb.max.x) / 2;
   const cy = (bb.min.y + bb.max.y) / 2;
   const minZ = bb.min.z;
   state.meshOriginOffset = { x: cx, y: cy, z: minZ };
-  geometry.translate(-cx, -cy, -minZ);
-  geometry.computeBoundingBox();
-  state.meshBounds = geometry.boundingBox.clone();
+  group.position.set(-cx, -cy, -minZ);
+  group.updateMatrixWorld(true);
 
+  state.meshBounds = new THREE.Box3().setFromObject(group);
+  currentModelGroup = group;
+  currentMeshes = meshes;
   currentMaterialSig = `${state.shading}|${activeClipSignature()}`;
-  currentMesh = new THREE.Mesh(geometry, buildMaterial(state.shading));
-  scene.add(currentMesh);
+
+  for (const mesh of currentMeshes) {
+    mesh.material = buildMaterial(state.shading, mesh.userData.baseMat);
+  }
+  scene.add(currentModelGroup);
 
   if (state.shading === 'xray') {
     ensureWireOverlay();
@@ -830,7 +1093,7 @@ async function fetchStlBufferViaMcp(filePath, token) {
     offset += chunk.length;
     if (chunk.done || chunk.length === 0) break;
     const pct = totalSize > 0 ? Math.round((offset / totalSize) * 100) : 100;
-    showStatus('Loading STL…', `${shortName} (${pct}%)`, 'info');
+    showStatus('Loading model…', `${shortName} (${pct}%)`, 'info');
   }
 
   const combined = new Uint8Array(totalSize);
@@ -847,7 +1110,7 @@ async function loadStlFromServer(filePath, prefetchedMeta = null) {
   state.activePath = filePath;
   highlightActiveFile();
   const name = basenameOfPath(filePath);
-  showStatus('Loading STL…', name, 'info');
+  showStatus('Loading model…', name, 'info');
 
   try {
     const [buf, meta] = await Promise.all([
@@ -860,7 +1123,7 @@ async function loadStlFromServer(filePath, prefetchedMeta = null) {
   } catch (err) {
     if (token !== state.loadToken) return;
     clearCurrentModel();
-    showStatus('Could not load STL', err.message || String(err), 'error');
+    showStatus('Could not load model', err.message || String(err), 'error');
   }
 }
 
@@ -888,8 +1151,8 @@ function renderFileList() {
 
   if (filtered.length === 0) {
     renderEmptyFileListMessage([
-      'No .stl files found.',
-      'Enter a folder path above or drag & drop an .stl file onto the viewport.',
+      'No .stl or .3mf files found.',
+      'Enter a folder path above or drag & drop an .stl or .3mf file onto the viewport.',
     ]);
     return;
   }
@@ -932,6 +1195,8 @@ function renderFileList() {
         triSpan.textContent = '0 tris (empty)';
       } else if (f.triangles !== null) {
         triSpan.textContent = `${f.triangles.toLocaleString()} tris`;
+      } else if (f.format === '3mf') {
+        triSpan.textContent = '3MF';
       } else {
         triSpan.textContent = 'ASCII';
       }
@@ -1049,7 +1314,7 @@ for (const axis of ['x', 'y', 'z']) {
 function handleRootSubmit() {
   const val = els.rootInput.value.trim();
   if (!val) return;
-  if (val.toLowerCase().endsWith('.stl')) {
+  if (isSupportedModelName(val)) {
     loadStlFromServer(val);
   } else {
     refreshFileList(val, false);
@@ -1065,8 +1330,8 @@ els.searchInput.addEventListener('input', renderFileList);
 
 // Local File Picker & Drag-and-Drop
 async function openLocalFile(file) {
-  if (!file || !file.name.toLowerCase().endsWith('.stl')) {
-    showStatus('Unsupported file', 'Please select or drop a .stl file.', 'warn');
+  if (!file || !isSupportedModelName(file.name)) {
+    showStatus('Unsupported file', 'Please select or drop an .stl or .3mf file.', 'warn');
     return;
   }
   state.activePath = null;
@@ -1555,7 +1820,7 @@ function updateSendUiState() {
     return;
   }
 
-  const hasModel = Boolean(currentMesh && state.meshBounds);
+  const hasModel = Boolean(currentMeshes.length > 0 && state.meshBounds);
   const axes = activeSliceAxes();
   els.btnSendAgent.disabled = !hasModel || state.isSendingContext;
   els.btnSendScreenshot.disabled = !hasModel || state.isSendingContext;
@@ -1564,7 +1829,7 @@ function updateSendUiState() {
   els.btnSendClear.classList.toggle('hidden', !state.hasAttachedContext);
 
   if (!hasModel) {
-    els.sendSectionSub.textContent = 'Load an STL model first';
+    els.sendSectionSub.textContent = 'Load an STL or 3MF model first';
   } else if (axes.length === 0) {
     els.sendSectionSub.textContent = 'Enable a Slice plane first';
   } else if (axes.length === 1) {
@@ -1595,7 +1860,7 @@ function closeSendPanel() {
 }
 
 async function sendToAgent(kind) {
-  if (!currentMesh || !state.meshBounds || state.isSendingContext) return;
+  if (currentMeshes.length === 0 || !state.meshBounds || state.isSendingContext) return;
   const sectionsInfo = collectSectionInfo();
   if (kind === 'section' && sectionsInfo.length === 0) {
     setSendFeedback('Enable at least one slice plane first.', true);
@@ -1757,7 +2022,7 @@ async function loadStlFromResourceUri(file) {
     return;
   }
   state.activePath = null;
-  showStatus('Loading STL…', name, 'info');
+  showStatus('Loading model…', name, 'info');
   try {
     const res = await app.readServerResource({ uri });
     if (token !== state.loadToken) return;
@@ -1767,7 +2032,7 @@ async function loadStlFromResourceUri(file) {
     let formatHint = null;
     if (typeof item.blob === 'string') {
       buf = base64ToUint8Array(item.blob).buffer;
-      formatHint = detectBufferStlFormat(buf);
+      formatHint = is3mfName(name) || isZipBuffer(buf) ? '3mf' : detectBufferStlFormat(buf);
     } else if (typeof item.text === 'string') {
       buf = new TextEncoder().encode(item.text).buffer;
       formatHint = 'ascii';
@@ -1778,7 +2043,7 @@ async function loadStlFromResourceUri(file) {
   } catch (err) {
     if (token !== state.loadToken) return;
     clearCurrentModel();
-    showStatus('Could not read STL file', err.message || String(err), 'error');
+    showStatus('Could not read model file', err.message || String(err), 'error');
   }
 }
 
@@ -1865,9 +2130,9 @@ app.onhostcontextchanged = (ctx) => applyHostContext(ctx);
 app.ontoolinput = ({ arguments: args }) => {
   if (args?.file?.name) {
     applyViewMode({ inline: false, fileViewer: true });
-    showStatus('Loading STL…', String(args.file.name), 'info');
+    showStatus('Loading model…', String(args.file.name), 'info');
   } else if (args?.path) {
-    showStatus('Loading STL…', basenameOfPath(args.path), 'info');
+    showStatus('Loading model…', basenameOfPath(args.path), 'info');
   }
 };
 
